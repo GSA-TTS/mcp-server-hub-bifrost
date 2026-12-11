@@ -35,6 +35,41 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestCG28UpgradeRedirectPolicy pins upstream PR #10436 semantics.
+func TestCG28UpgradeRedirectPolicy(t *testing.T) {
+	for _, strict := range []bool{false, true} {
+		c, err := (&MCPManager{logger: defaultLogger}).buildTLSHTTPClient(&schemas.MCPClientConfig{RequirePublicTarget: strict})
+		require.NoError(t, err)
+		require.NotNil(t, c.CheckRedirect)
+		first, err := http.NewRequest(http.MethodPost, "http://example.test/mcp", nil)
+		require.NoError(t, err)
+		for _, tc := range []struct {
+			url     string
+			allowed bool
+		}{
+			{url: "http://EXAMPLE.test:80/next", allowed: true},
+			{url: "https://example.test:443/next", allowed: true},
+			{url: "http://example.test:8080/next", allowed: false},
+			{url: "https://other.test/next", allowed: false},
+		} {
+			next, err := http.NewRequest(http.MethodPost, tc.url, nil)
+			require.NoError(t, err)
+			err = c.CheckRedirect(next, []*http.Request{first})
+			if tc.allowed {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, http.ErrUseLastResponse)
+			}
+		}
+		via := make([]*http.Request, mcpMaxRedirects+1)
+		for i := range via {
+			via[i] = first
+		}
+		require.ErrorIs(t, c.CheckRedirect(first, via), http.ErrUseLastResponse)
+		require.NoError(t, c.CheckRedirect(first, via[:mcpMaxRedirects]))
+	}
+}
+
 func TestCreateSTDIOConnectionAllowsInlineEnvAssignments(t *testing.T) {
 	t.Parallel()
 

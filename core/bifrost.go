@@ -10363,13 +10363,17 @@ func (p *PluginPipeline) RunPreRequestHooks(ctx *schemas.BifrostContext, req *sc
 // was handed pass on unchanged, so the rest of the chain and the caller never see it.
 // For streams the hooks run per chunk on the provider goroutine, which has nothing else
 // to catch a panic before it ends the process.
+type postLLMHookPanicError struct{ message string }
+
+func (e *postLLMHookPanicError) Error() string { return e.message }
+
 func (p *PluginPipeline) callPostLLMHook(plugin schemas.LLMPlugin, pluginName string, ctx *schemas.BifrostContext, resp *schemas.BifrostResponse, bifrostErr *schemas.BifrostError) (outResp *schemas.BifrostResponse, outErr *schemas.BifrostError, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			summary := providerUtils.PanicSummary(r)
 			p.logger.Error("recovered from panic in PostLLMHook for plugin %s: %s\n%s", pluginName, summary, debug.Stack())
 			outResp, outErr = resp, bifrostErr
-			err = fmt.Errorf("panic in PostLLMHook for plugin %s: %s", pluginName, summary)
+			err = &postLLMHookPanicError{message: fmt.Sprintf("panic in PostLLMHook for plugin %s: %s", pluginName, summary)}
 		}
 	}()
 	return plugin.PostLLMHook(ctx, resp, bifrostErr)
@@ -10442,6 +10446,14 @@ func (p *PluginPipeline) RunPostLLMHooks(ctx *schemas.BifrostContext, resp *sche
 			}
 			// Restore the parent so the next plugin is a sibling, not chained under this one.
 			ctx.SetValue(schemas.BifrostContextKeySpanID, prevSpanID)
+		}
+		if failClosed, _ := ctx.Value(schemas.BifrostContextKeyFailClosedPostHookPanic).(bool); failClosed {
+			if _, isPanic := errors.AsType[*postLLMHookPanicError](err); isPanic {
+				// Never let a later hook recover a mandatory failure or release
+				// partially checked output. The caller sees no panic value.
+				return nil, &schemas.BifrostError{IsBifrostError: true,
+					Error: &schemas.ErrorField{Message: "LLM gateway inference failed"}}
+			}
 		}
 		// If a plugin recovers from an error (sets bifrostErr to nil and sets resp), allow that
 		// If a plugin invalidates a response (sets resp to nil and sets bifrostErr), allow that

@@ -3974,7 +3974,7 @@ func (m *MCPManager) buildTLSHTTPClientWithProxyAndResolver(config *schemas.MCPC
 	// and on the direct path (no proxy configured, or a NO_PROXY match) the
 	// dialer sees the real target.
 	if !config.RequirePublicTarget {
-		return &http.Client{Transport: newTransport(mcpProxySelector(proxy, false, resolver), network.PrivateNetworkDialContext(mcpDialTimeout))}, nil
+		return &http.Client{Transport: newTransport(mcpProxySelector(proxy, false, resolver), network.PrivateNetworkDialContext(mcpDialTimeout)), CheckRedirect: mcpCheckRedirect}, nil
 	}
 	// A RequirePublicTarget client needs two dial policies: the strict one for
 	// its destinations and the private-network one for the proxy itself, which
@@ -3983,11 +3983,67 @@ func (m *MCPManager) buildTLSHTTPClientWithProxyAndResolver(config *schemas.MCPC
 	// is selected for it, on two separate transports, so a direct request can
 	// never inherit the proxy policy because its destination happens to be an
 	// address a proxied request used before.
-	return &http.Client{Transport: &network.ProxyAwareTransport{
+	return &http.Client{CheckRedirect: mcpCheckRedirect, Transport: &network.ProxyAwareTransport{
 		Proxy:    proxy,
 		Direct:   newTransport(nil, network.SSRFSafeDialContext(mcpDialTimeout)),
 		ViaProxy: newTransport(mcpProxySelector(proxy, true, resolver), network.PrivateNetworkDialContext(mcpDialTimeout)),
 	}}, nil
+}
+
+// mcpMaxRedirects bounds how many redirects an MCP HTTP client follows.
+const mcpMaxRedirects = 5
+
+// mcpCheckRedirect follows same-origin redirects and same-host default-port
+// HTTP-to-HTTPS upgrades. Refused redirects return their original 3xx response.
+// Port defaults and ASCII hostname comparison match upstream PR #10436.
+func mcpCheckRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) == 0 {
+		return nil
+	}
+	if len(via) > mcpMaxRedirects {
+		return http.ErrUseLastResponse
+	}
+	origin, next := via[0].URL, req.URL
+	originScheme, nextScheme := asciiLower(origin.Scheme), asciiLower(next.Scheme)
+	if asciiLower(origin.Hostname()) != asciiLower(next.Hostname()) {
+		return http.ErrUseLastResponse
+	}
+	originPort, nextPort := mcpEffectivePort(originScheme, origin.Port()), mcpEffectivePort(nextScheme, next.Port())
+	if originScheme == nextScheme && originPort == nextPort {
+		return nil
+	}
+	if originScheme == "http" && nextScheme == "https" && originPort == "80" && nextPort == "443" {
+		return nil
+	}
+	return http.ErrUseLastResponse
+}
+
+func mcpEffectivePort(scheme, port string) string {
+	if port != "" {
+		return port
+	}
+	switch scheme {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	}
+	return ""
+}
+
+func asciiLower(s string) string {
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= 'A' && c <= 'Z' {
+			b := []byte(s)
+			for j := i; j < len(b); j++ {
+				if b[j] >= 'A' && b[j] <= 'Z' {
+					b[j] += 'a' - 'A'
+				}
+			}
+			return string(b)
+		}
+	}
+	return s
 }
 
 // mcpProxySelector wraps an http.Transport Proxy selector so the dial-time
